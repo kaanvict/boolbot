@@ -255,6 +255,23 @@ def label(track):
     return f"**{track['title']}**" + (f" [{d}]" if d else "")
 
 
+class YouTubeBlocked(RuntimeError):
+    """YouTube answered 'Sign in to confirm you're not a bot' for this connection."""
+
+
+def youtube_bot_check():
+    """True if yt-dlp's latest output (tools.log) is YouTube's bot check."""
+    try:
+        with open(TOOLS_LOG, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 3000))
+            tail = f.read().decode("utf-8", "ignore").lower()
+    except OSError:
+        return False
+    last = tail.rsplit("error:", 1)[-1] if "error:" in tail else ""
+    return "not a bot" in last or "google.com/sorry" in last
+
+
 class YTDLSource(discord.AudioSource):
     """yt-dlp | ffmpeg -> 48kHz s16le PCM for Discord. No console windows.
 
@@ -278,6 +295,9 @@ class YTDLSource(discord.AudioSource):
                 return
             log.warning("No audio from %s (attempt %d/%d), retrying", url, attempt, self.ATTEMPTS)
             self._kill()
+            if youtube_bot_check():
+                self.errlog.close()
+                raise YouTubeBlocked(url)  # retrying only prolongs the block
             time.sleep(1.5 * attempt)
         self.errlog.close()
         raise RuntimeError("YouTube refused the stream several times")
@@ -515,13 +535,73 @@ async def play_next(guild):
         return
     if vc.is_playing() or vc.is_paused() or not queue:
         return  # something else started playing while the radio was loading
+    if guild.id in yt_paused:
+        return  # waiting for YouTube's block to lift; youtube_probe resumes us
     track = queue.pop(0)
     try:
         await start_track(guild, vc, track)
+    except YouTubeBlocked:
+        queue.insert(0, track)
+        await pause_for_youtube(guild)
     except Exception:
         log.exception("Failed to start %s", track["title"])
         await announce(guild, f"Failed to load {label(track)}, skipping.")
         await play_next(guild)
+
+
+yt_paused: set[int] = set()  # guilds waiting for YouTube to stop blocking us
+YT_PROBE_EVERY = 600  # seconds between quiet checks while blocked
+
+
+async def pause_for_youtube(guild):
+    first = guild.id not in yt_paused
+    yt_paused.add(guild.id)
+    log.warning("YouTube bot check: pausing %s until it clears", guild.name)
+    await end_session(guild, "⛔ YouTube is blocking this connection for now. Queue kept; "
+                             "I'll resume on my own when it clears.")
+    if first:
+        await announce(guild, "⛔ YouTube is temporarily blocking me (\"confirm you're not a bot\"). "
+                              "Your queue is kept and I'll **resume automatically** when it clears. "
+                              "Retrying sooner makes the block last longer.")
+    if not youtube_probe.is_running():
+        youtube_probe.start()
+
+
+def youtube_ok(url):
+    """One quiet request: can yt-dlp get a stream URL for this video right now?"""
+    r = subprocess.run([PYTHON, "-m", "yt_dlp", "-f", "bestaudio/best", "--no-playlist", "-g",
+                        "--quiet", "--no-warnings", url],
+                       capture_output=True, text=True, timeout=60, creationflags=NO_WINDOW)
+    return r.returncode == 0 and r.stdout.startswith("http")
+
+
+@tasks.loop(seconds=YT_PROBE_EVERY)
+async def youtube_probe():
+    if youtube_probe.current_loop == 0:
+        return  # first tick fires immediately; wait a full interval first
+    if not yt_paused:
+        youtube_probe.stop()
+        return
+    gid = next(iter(yt_paused))
+    queue = get_queue(gid)
+    url = queue[0]["webpage_url"] if queue else "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    try:
+        ok = await asyncio.to_thread(youtube_ok, url)
+    except Exception:
+        ok = False
+    log.info("YouTube probe: %s", "clear" if ok else "still blocked")
+    if not ok:
+        return
+    for gid in list(yt_paused):
+        yt_paused.discard(gid)
+        guild = bot.get_guild(gid)
+        if not guild:
+            continue
+        vc = guild.voice_client
+        if vc and vc.is_connected() and get_queue(gid):
+            await announce(guild, "✅ YouTube is back. Resuming the queue.")
+            await play_next(guild)
+    youtube_probe.stop()
 
 
 async def end_session(guild, note="Nothing playing."):
@@ -1095,15 +1175,19 @@ async def handle_play(interaction, query):
         return
     track["requester"] = requester(interaction)
 
-    if vc.is_playing() or vc.is_paused() or interaction.guild_id in loading:
+    if vc.is_playing() or vc.is_paused() or interaction.guild_id in loading or interaction.guild_id in yt_paused:
         pos = enqueue(interaction.guild_id, [track])
-        await interaction.followup.send(f"➕ Queued #{pos}: {label(track)}")
+        note = " (YouTube is blocking me right now; it plays when that clears)" if interaction.guild_id in yt_paused else ""
+        await interaction.followup.send(f"➕ Queued #{pos}: {label(track)}{note}")
         await refresh_panel(interaction.guild)
         return
 
     await interaction.followup.send(f"🎵 Loading {label(track)}…")
     try:
         await start_track(interaction.guild, vc, track)
+    except YouTubeBlocked:
+        get_queue(interaction.guild_id).insert(0, track)
+        await pause_for_youtube(interaction.guild)
     except Exception as e:
         log.exception("Failed to stream")
         await interaction.followup.send(f"Failed to stream {label(track)}: `{e}`")
