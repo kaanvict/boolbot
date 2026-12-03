@@ -1631,7 +1631,7 @@ def history_message(guild, scope, count=None, who=None):
         text += line + "\n"
     e.description = text
     e.set_footer(text=f"{guild.name} · Buttons open the songs as a playlist. No sign-in needed. "
-                      "In YouTube Music: ⋮ → Add to playlist saves them all.")
+                      "In YouTube Music the whole session plays as your queue (Up next).")
     return e, songs
 
 
@@ -1661,8 +1661,11 @@ async def playlist_view(songs):
         part = "" if len(links) == 1 else f" ({lo}–{hi})"
         view.add_item(discord.ui.Button(label=f"▶ Open in YouTube{part}", url=url, row=n % 5))
         if lid:
+            # The YT Music app can't show a temporary list as a playlist page ("Error loading"),
+            # but plays it fine as a queue: open the first song with the list attached.
+            first = songs[lo - 1]["id"]
             view.add_item(discord.ui.Button(label=f"🎵 Open in YouTube Music{part}", row=n % 5,
-                                            url=f"https://music.youtube.com/playlist?list={lid}"))
+                                            url=f"https://music.youtube.com/watch?v={first}&list={lid}"))
     return view
 
 
