@@ -398,7 +398,7 @@ async def start_track(guild, vc, track):
         recent = played_ids.setdefault(guild.id, [])
         recent.append(vid)
         del recent[:-200]
-        record_history(guild, track, vid)
+        await record_history(guild, track, vid)
     await set_presence(track)
     await set_vc_status(guild, f"🎵 {song_name(track)}")
     await post_panel(guild)
@@ -408,41 +408,195 @@ HISTORY_FILE = HERE / "history.jsonl"  # one line per song played, survives rest
 PLAYLIST_CHUNK = 38  # video ids per link: Discord link buttons max out at 512 characters
 
 
-def record_history(guild, track, vid):
-    entry = {"t": int(time.time()), "guild": guild.id, "id": vid, "title": track["title"],
-             "by": track.get("by") or "", "requester": track.get("requester") or "",
-             "radio": bool(track.get("radio"))}
+# Sessions: a session starts with the first song played after downtime and keeps going
+# through restarts, voice reconnects and midnight. It ends when someone presses "End session"
+# on the question posted when the bot leaves voice, or after SESSION_GAP with no songs.
+SESSION_DIR = HERE / "sessions"         # one plain-text file per session, kept KEEP_DAYS
+SESSION_STATE = SESSION_DIR / "state.json"
+SESSION_GAP = 6 * 3600                  # this much downtime starts a new session by itself
+KEEP_DAYS = 30
+sessions: dict[str, dict] = {}          # str(guild id) -> current session
+restarting = False                      # set by /restart so leaving voice doesn't ask to end
+
+
+def load_sessions():
+    try:
+        sessions.update(json.loads(SESSION_STATE.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass
+
+
+def save_sessions():
+    try:
+        SESSION_DIR.mkdir(exist_ok=True)
+        tmp = SESSION_STATE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sessions), encoding="utf-8")
+        os.replace(tmp, SESSION_STATE)
+    except OSError:
+        log.exception("Couldn't save sessions")
+
+
+def prune_old_history():
+    """Drop session files and history lines older than KEEP_DAYS."""
+    cutoff = time.time() - KEEP_DAYS * 86400
+    for f in SESSION_DIR.glob("*.txt"):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+        except OSError:
+            pass
+    try:
+        lines = HISTORY_FILE.read_text(encoding="utf-8").splitlines()
+        keep = [ln for ln in lines if '"t": ' in ln and json.loads(ln).get("t", 0) >= cutoff]
+        if len(keep) < len(lines):
+            HISTORY_FILE.write_text("".join(ln + "\n" for ln in keep), encoding="utf-8")
+    except (OSError, ValueError):
+        pass
+
+
+def current_session(guild, now):
+    """The guild's running session, or a new one after an end or a long downtime."""
+    s = sessions.get(str(guild.id))
+    if s and not s.get("ended") and now - s["last"] <= SESSION_GAP:
+        return s
+    sid = time.strftime("%Y-%m-%d_%H%M", time.localtime(now))
+    name = re.sub(r"[^\w-]+", "-", guild.name).strip("-") or str(guild.id)
+    s = {"id": sid, "start": now, "last": now, "count": 0, "file": f"{sid}_{name}.txt"}
+    sessions[str(guild.id)] = s
+    try:
+        SESSION_DIR.mkdir(exist_ok=True)
+        with open(SESSION_DIR / s["file"], "a", encoding="utf-8") as f:
+            f.write(f"BoolBot session in {guild.name}, started {time.strftime('%a %b %d %Y, %H:%M', time.localtime(now))}\n\n")
+    except OSError:
+        log.exception("Couldn't start session file")
+    log.info("New session %s in %s", sid, guild.name)
+    return s
+
+
+async def record_history(guild, track, vid):
+    now = time.time()
+    s = current_session(guild, now)
+    stale = s.pop("prompt", None)  # music is back before anyone answered: the session continues
+    s["last"] = now
+    s["count"] += 1
+    who = track.get("requester") or ""
+    entry = {"t": int(now), "guild": guild.id, "id": vid, "title": track["title"],
+             "by": track.get("by") or "", "requester": who,
+             "radio": bool(track.get("radio")), "session": s["id"]}
     try:
         with open(HISTORY_FILE, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        with open(SESSION_DIR / s["file"], "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%H:%M', time.localtime(now))}  {song_name(track)}  https://youtu.be/{vid}"
+                    + (f"  (queued by {who})" if who else "") + ("  [radio]" if track.get("radio") else "") + "\n")
     except OSError:
         log.exception("Couldn't write history")
+    save_sessions()
+    if stale:
+        await edit_prompt(stale, "↪️ Music started again, so the session continues.")
 
 
-def load_history(guild_id, count, who=None, today=False):
-    """Most recent `count` distinct songs for a guild, oldest first."""
+def _session_runs(entries):
+    """Give old entries (from before sessions existed) a session id by the downtime rule."""
+    last_t, legacy = None, None
+    for e in entries:
+        if "session" not in e:
+            if last_t is None or e["t"] - last_t > SESSION_GAP or legacy is None:
+                legacy = "legacy-" + time.strftime("%Y-%m-%d_%H%M", time.localtime(e["t"]))
+            e["session"] = legacy
+        last_t = e["t"]
+    return entries
+
+
+def load_history(guild_id, count, who=None, session="current"):
+    """Distinct songs for a guild, oldest first: a whole session, or the most recent `count`."""
     try:
         lines = HISTORY_FILE.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return []
-    midnight = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
-    picked, seen = [], set()
-    for line in reversed(lines):
+    entries = []
+    for line in lines:
         try:
             e = json.loads(line)
         except ValueError:
             continue
-        if e.get("guild") != guild_id or e["id"] in seen:
-            continue
-        if today and e["t"] < midnight:
-            break
-        if who and e.get("requester", "").lower() not in who:
+        if e.get("guild") == guild_id:
+            entries.append(e)
+    entries = _session_runs(entries)
+    if session in ("current", "previous"):
+        order = list(dict.fromkeys(e["session"] for e in entries))
+        idx = -1 if session == "current" else -2
+        if len(order) < -idx:
+            return []
+        entries = [e for e in entries if e["session"] == order[idx]]
+    picked, seen = [], set()
+    for e in reversed(entries):
+        if e["id"] in seen or (who and e.get("requester", "").lower() not in who):
             continue
         seen.add(e["id"])
         picked.append(e)
         if len(picked) >= count:
             break
     return picked[::-1]
+
+
+async def edit_prompt(where, text):
+    ch_id, msg_id = where
+    ch = bot.get_channel(ch_id)
+    if ch:
+        try:
+            await ch.get_partial_message(msg_id).edit(content=text, view=None)
+        except discord.HTTPException:
+            pass
+
+
+class SessionPrompt(discord.ui.View):
+    """'End this session?' Persistent: its buttons keep working after a restart."""
+
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def _resolve(self, interaction, end):
+        s = sessions.get(str(interaction.guild_id))
+        if not s or not s.get("prompt") or s["prompt"][1] != interaction.message.id:
+            await interaction.response.edit_message(view=None)
+            return
+        s.pop("prompt")
+        if end:
+            s["ended"] = True
+            text = (f"✅ Session ended by {interaction.user.display_name} ({s['count']} songs). "
+                    "`/history` has its playlist; the next `/play` starts a new session.")
+        else:
+            text = f"👍 {interaction.user.display_name} kept the session going."
+        save_sessions()
+        await interaction.response.edit_message(content=text, view=None)
+
+    @discord.ui.button(label="End session", style=discord.ButtonStyle.danger, custom_id="boolbot:session:end")
+    async def end(self, interaction, _button):
+        await self._resolve(interaction, True)
+
+    @discord.ui.button(label="Keep going", style=discord.ButtonStyle.secondary, custom_id="boolbot:session:keep")
+    async def keep(self, interaction, _button):
+        await self._resolve(interaction, False)
+
+
+async def ask_end_session(guild):
+    """Posted in #boolbot when the bot leaves voice. No answer = the session carries on."""
+    s = sessions.get(str(guild.id))
+    if restarting or not s or s.get("ended") or not s.get("count") or s.get("prompt"):
+        return
+    ch = panel_home(guild)
+    if not ch:
+        return
+    try:
+        msg = await ch.send(
+            f"🔚 I left voice. End this session? ({s['count']} songs since <t:{int(s['start'])}:f>)\n"
+            "If nobody answers, it carries on the next time someone uses `/play`.",
+            view=SessionPrompt(), silent=True)
+    except discord.HTTPException:
+        return
+    s["prompt"] = [ch.id, msg.id]
+    save_sessions()
 
 
 def playlist_links(ids):
@@ -1011,6 +1165,7 @@ async def on_voice_state_update(member, before, after):
         # Bot got disconnected (kicked, or channel deleted).
         queues.pop(guild.id, None)
         await end_session(guild, "Disconnected from voice.")
+        await ask_end_session(guild)
         return
     if not vc or not vc.channel or member.bot:
         return
@@ -1216,6 +1371,11 @@ async def play_artist(interaction, vc, query, tracks):
 @app_commands.guild_only()
 async def add(interaction: discord.Interaction, query: str, position: int = None):
     await interaction.response.defer()
+    await add_songs(interaction, query, position)
+
+
+async def add_songs(interaction, query, position=None):
+    """Shared by /add and /queue <song>. Interaction must be deferred."""
     spotify = await expand_spotify(interaction, query)
     if spotify is False:
         return
@@ -1342,9 +1502,15 @@ async def stop(interaction: discord.Interaction):
     await interaction.response.send_message("⏹️ Stopped and disconnected.")
 
 
-@bot.tree.command(name="queue", description="Show the full queue")
+@bot.tree.command(name="queue", description="Show the queue, or add songs to it (same as /add)")
+@app_commands.describe(query="Optional: song, link or 'a, b, c' to add. Leave empty to see the queue",
+                       position="Queue position for the added songs (optional)")
 @app_commands.guild_only()
-async def show_queue(interaction: discord.Interaction):
+async def show_queue(interaction: discord.Interaction, query: str = None, position: int = None):
+    if query:
+        await interaction.response.defer()
+        await add_songs(interaction, query, position)
+        return
     queue = get_queue(interaction.guild_id)
     now = current_track.get(interaction.guild_id)
     e = discord.Embed(title="Queue", color=ACCENT_PLAYING)
@@ -1410,19 +1576,29 @@ bot.tree.add_command(play_in_voice)
 
 
 @bot.tree.command(name="history", description="Songs played here, as a one-click YouTube playlist (only you see it)")
-@app_commands.describe(count="How many recent songs (default 25, max 100)",
-                       who="Only songs this person queued",
-                       today="Only songs played today")
+@app_commands.describe(session="Which songs (default: this session)",
+                       count="At most this many, newest kept (default: all of the session, or 25 recent)",
+                       who="Only songs this person queued")
+@app_commands.choices(session=[
+    app_commands.Choice(name="This session", value="current"),
+    app_commands.Choice(name="Previous session", value="previous"),
+    app_commands.Choice(name="Most recent songs (any session)", value="recent"),
+])
 @app_commands.guild_only()
-async def history(interaction: discord.Interaction, count: app_commands.Range[int, 1, 100] = 25,
-                  who: discord.Member = None, today: bool = False):
+async def history(interaction: discord.Interaction, session: app_commands.Choice[str] = None,
+                  count: app_commands.Range[int, 1, 200] = None, who: discord.Member = None):
+    scope = session.value if session else "current"
+    count = count or (25 if scope == "recent" else 200)
     names = {n.lower() for n in (who.display_name, who.global_name, who.name) if n} if who else None
-    songs = load_history(interaction.guild_id, count, names, today)
+    songs = load_history(interaction.guild_id, count, names, scope)
     if not songs:
         await interaction.response.send_message("No songs in the history for that yet.", ephemeral=True)
         return
-    scope = ("today" if today else "recently") + (f" queued by {who.display_name}" if who else "")
-    e = discord.Embed(title=f"🕘 {len(songs)} songs played {scope}", color=ACCENT_PLAYING)
+    when = time.strftime("%b %d, %H:%M", time.localtime(songs[0]["t"]))
+    label_scope = {"current": f"this session (since {when})", "previous": f"the previous session ({when})",
+                   "recent": "recently"}[scope]
+    by = f" queued by {who.display_name}" if who else ""
+    e = discord.Embed(title=f"🕘 {len(songs)} songs from {label_scope}{by}", color=ACCENT_PLAYING)
     lines = [f"`{i}.` [{trim(song_name(s), 80)}](https://youtu.be/{s['id']})" for i, s in enumerate(songs, 1)]
     text = ""
     for i, line in enumerate(lines):
@@ -1446,6 +1622,8 @@ async def history(interaction: discord.Interaction, count: app_commands.Range[in
 async def restart(interaction: discord.Interaction):
     await interaction.response.send_message("🔄 Restarting. Back in about 20 seconds; then `/play` again.")
     log.warning("Restart requested by %s in %s", interaction.user, interaction.guild.name)
+    global restarting
+    restarting = True  # leaving voice for a restart shouldn't ask to end the session
     for guild in bot.guilds:
         if guild.voice_client:
             try:
@@ -1551,6 +1729,9 @@ def watchdog_thread():
 
 
 async def _setup_hook():
+    load_sessions()
+    prune_old_history()
+    bot.add_view(SessionPrompt())  # keeps old "End this session?" buttons working
     asyncio.get_running_loop().create_task(watchdog_beat())
     import threading
     threading.Thread(target=watchdog_thread, daemon=True, name="watchdog").start()
