@@ -1587,13 +1587,21 @@ bot.tree.add_command(play_in_voice)
 @app_commands.guild_only()
 async def history(interaction: discord.Interaction, session: app_commands.Choice[str] = None,
                   count: app_commands.Range[int, 1, 200] = None, who: discord.Member = None):
-    scope = session.value if session else "current"
-    count = count or (25 if scope == "recent" else 200)
-    names = {n.lower() for n in (who.display_name, who.global_name, who.name) if n} if who else None
-    songs = load_history(interaction.guild_id, count, names, scope)
-    if not songs:
+    msg = history_message(interaction.guild, session.value if session else "current", count, who)
+    if not msg:
         await interaction.response.send_message("No songs in the history for that yet.", ephemeral=True)
         return
+    e, view, _ = msg
+    await interaction.response.send_message(embed=e, view=view, ephemeral=True)
+
+
+def history_message(guild, scope, count=None, who=None):
+    """(embed, view with playlist buttons, songs) for /history and /send, or None if empty."""
+    count = count or (25 if scope == "recent" else 200)
+    names = {n.lower() for n in (who.display_name, who.global_name, who.name) if n} if who else None
+    songs = load_history(guild.id, count, names, scope)
+    if not songs:
+        return None
     when = time.strftime("%b %d, %H:%M", time.localtime(songs[0]["t"]))
     label_scope = {"current": f"this session (since {when})", "previous": f"the previous session ({when})",
                    "recent": "recently"}[scope]
@@ -1607,14 +1615,56 @@ async def history(interaction: discord.Interaction, session: app_commands.Choice
             break
         text += line + "\n"
     e.description = text
-    e.set_footer(text="Buttons open the songs as a YouTube playlist. No sign-in needed.")
+    e.set_footer(text=f"{guild.name} · Buttons open the songs as a YouTube playlist. No sign-in needed.")
     view = discord.ui.View()
     links = playlist_links([s["id"] for s in songs])
     for n, url in enumerate(links):
         lo, hi = n * PLAYLIST_CHUNK + 1, min((n + 1) * PLAYLIST_CHUNK, len(songs))
         label = "▶ Open as playlist" if len(links) == 1 else f"▶ Songs {lo}–{hi}"
         view.add_item(discord.ui.Button(label=label, url=url))
-    await interaction.response.send_message(embed=e, view=view, ephemeral=True)
+    return e, view, songs
+
+
+def session_file(guild_id, songs):
+    """The plain-text file for the session these songs came from, if it still exists."""
+    sid = songs[-1].get("session", "") if songs else ""
+    if not sid or sid.startswith("legacy-"):
+        return None
+    return next(iter(sorted(SESSION_DIR.glob(f"{sid}_*.txt"))), None)
+
+
+@bot.tree.command(name="send", description="DM the session's songs as a YouTube playlist, to keep or save")
+@app_commands.describe(session="Which session (default: this one)",
+                       to="Who gets the DM (default: you)")
+@app_commands.choices(session=[
+    app_commands.Choice(name="This session", value="current"),
+    app_commands.Choice(name="Previous session", value="previous"),
+])
+@app_commands.guild_only()
+async def send(interaction: discord.Interaction, session: app_commands.Choice[str] = None,
+               to: discord.Member = None):
+    target = to or interaction.user
+    if target.bot:
+        await interaction.response.send_message("Bots can't get DMs from me.", ephemeral=True)
+        return
+    msg = history_message(interaction.guild, session.value if session else "current")
+    if not msg:
+        await interaction.response.send_message("No songs in that session yet.", ephemeral=True)
+        return
+    e, view, songs = msg
+    path = session_file(interaction.guild_id, songs)
+    note = "" if target == interaction.user else f"🎶 {interaction.user.display_name} sent you this from {interaction.guild.name}."
+    try:
+        await target.send(content=note or None, embed=e, view=view,
+                          file=discord.File(path, filename=path.name) if path else discord.utils.MISSING)
+    except discord.Forbidden:
+        who = "You don't" if target == interaction.user else f"{target.display_name} doesn't"
+        await interaction.response.send_message(
+            f"{who} accept DMs from server members, so here it is instead (only you see this):",
+            embed=e, view=view, ephemeral=True)
+        return
+    where = "your DMs" if target == interaction.user else f"{target.display_name}'s DMs"
+    await interaction.response.send_message(f"📬 Sent {len(songs)} songs to {where}.", ephemeral=True)
 
 
 @bot.tree.command(name="restart", description="Restart BoolBot if it's acting up (back in about 20 seconds)")
