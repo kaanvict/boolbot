@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 import html
@@ -1629,14 +1630,40 @@ def history_message(guild, scope, count=None, who=None):
             break
         text += line + "\n"
     e.description = text
-    e.set_footer(text=f"{guild.name} · Buttons open the songs as a YouTube playlist. No sign-in needed.")
+    e.set_footer(text=f"{guild.name} · Buttons open the songs as a playlist. No sign-in needed. "
+                      "In YouTube Music: ⋮ → Add to playlist saves them all.")
+    return e, songs
+
+
+def temp_playlist_id(url):
+    """youtube.com/watch_videos redirects to watch?v=..&list=TL...: that list also opens in YouTube Music."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    try:
+        urllib.request.build_opener(NoRedirect).open(
+            urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=10)
+    except urllib.error.HTTPError as e:
+        m = re.search(r"[?&]list=([\w-]+)", e.headers.get("Location") or "")
+        return m.group(1) if m else None
+    except Exception:
+        return None
+    return None
+
+
+async def playlist_view(songs):
+    """Two buttons per chunk of songs: Open in YouTube, Open in YouTube Music."""
     view = discord.ui.View()
     links = playlist_links([s["id"] for s in songs])
-    for n, url in enumerate(links):
+    ytm = await asyncio.gather(*(asyncio.to_thread(temp_playlist_id, u) for u in links))
+    for n, (url, lid) in enumerate(zip(links, ytm)):
         lo, hi = n * PLAYLIST_CHUNK + 1, min((n + 1) * PLAYLIST_CHUNK, len(songs))
-        label = "▶ Open as playlist" if len(links) == 1 else f"▶ Songs {lo}–{hi}"
-        view.add_item(discord.ui.Button(label=label, url=url))
-    return e, view, songs
+        part = "" if len(links) == 1 else f" ({lo}–{hi})"
+        view.add_item(discord.ui.Button(label=f"▶ Open in YouTube{part}", url=url, row=n % 5))
+        if lid:
+            view.add_item(discord.ui.Button(label=f"🎵 Open in YouTube Music{part}", row=n % 5,
+                                            url=f"https://music.youtube.com/playlist?list={lid}"))
+    return view
 
 
 def session_file(guild_id, songs):
@@ -1665,7 +1692,9 @@ async def send(interaction: discord.Interaction, session: app_commands.Choice[st
     if not msg:
         await interaction.response.send_message("No songs in that session yet.", ephemeral=True)
         return
-    e, view, songs = msg
+    await interaction.response.defer(ephemeral=True)  # building the YouTube Music links takes a moment
+    e, songs = msg
+    view = await playlist_view(songs)
     path = session_file(interaction.guild_id, songs)
     note = "" if target == interaction.user else f"🎶 {interaction.user.display_name} sent you this from {interaction.guild.name}."
     try:
@@ -1673,12 +1702,12 @@ async def send(interaction: discord.Interaction, session: app_commands.Choice[st
                           file=discord.File(path, filename=path.name) if path else discord.utils.MISSING)
     except discord.Forbidden:
         who = "You don't" if target == interaction.user else f"{target.display_name} doesn't"
-        await interaction.response.send_message(
+        await interaction.followup.send(
             f"{who} accept DMs from server members, so here it is instead (only you see this):",
             embed=e, view=view, ephemeral=True)
         return
     where = "your DMs" if target == interaction.user else f"{target.display_name}'s DMs"
-    await interaction.response.send_message(f"📬 Sent {len(songs)} songs to {where}.", ephemeral=True)
+    await interaction.followup.send(f"📬 Sent {len(songs)} songs to {where}.", ephemeral=True)
 
 
 @bot.tree.command(name="restart", description="Restart BoolBot if it's acting up (back in about 20 seconds)")
