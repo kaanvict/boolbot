@@ -1575,24 +1575,38 @@ async def play_in_voice(interaction: discord.Interaction, message: discord.Messa
 bot.tree.add_command(play_in_voice)
 
 
-@bot.tree.command(name="history", description="Songs played here, as a one-click YouTube playlist (only you see it)")
-@app_commands.describe(session="Which songs (default: this session)",
-                       count="At most this many, newest kept (default: all of the session, or 25 recent)",
-                       who="Only songs this person queued")
+@bot.tree.command(name="history", description="Post the songs played this session in this channel")
+@app_commands.describe(session="Which session (default: this one)")
 @app_commands.choices(session=[
     app_commands.Choice(name="This session", value="current"),
     app_commands.Choice(name="Previous session", value="previous"),
-    app_commands.Choice(name="Most recent songs (any session)", value="recent"),
 ])
 @app_commands.guild_only()
-async def history(interaction: discord.Interaction, session: app_commands.Choice[str] = None,
-                  count: app_commands.Range[int, 1, 200] = None, who: discord.Member = None):
-    msg = history_message(interaction.guild, session.value if session else "current", count, who)
-    if not msg:
-        await interaction.response.send_message("No songs in the history for that yet.", ephemeral=True)
+async def history(interaction: discord.Interaction, session: app_commands.Choice[str] = None):
+    scope = session.value if session else "current"
+    songs = load_history(interaction.guild_id, 500, None, scope)
+    if not songs:
+        await interaction.response.send_message("No songs in that session yet.", ephemeral=True)
         return
-    e, view, _ = msg
-    await interaction.response.send_message(embed=e, view=view, ephemeral=True)
+    when = time.strftime("%a %b %d, %H:%M", time.localtime(songs[0]["t"]))
+    head = f"🕘 **{'This' if scope == 'current' else 'Previous'} session**: {len(songs)} songs since {when}"
+    lines = [head] + [
+        f"`{i}.` {time.strftime('%H:%M', time.localtime(s['t']))}  {song_name(s)}"
+        + (f"  · {s['requester']}" if s.get("requester") else "")
+        for i, s in enumerate(songs, 1)
+    ] + ["*`/send` DMs these as a YouTube playlist.*"]
+    chunks, cur = [], ""
+    for line in lines:
+        line = trim(line, 300)
+        if len(cur) + len(line) + 1 > 1900:
+            chunks.append(cur)
+            cur = ""
+        cur += line + "\n"
+    chunks.append(cur)
+    await interaction.response.send_message(chunks[0], silent=True,
+                                            allowed_mentions=discord.AllowedMentions.none())
+    for chunk in chunks[1:]:
+        await interaction.followup.send(chunk, silent=True, allowed_mentions=discord.AllowedMentions.none())
 
 
 def history_message(guild, scope, count=None, who=None):
