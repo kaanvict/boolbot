@@ -5,3 +5,5 @@ boolbot.log
 tools.log
 panels.json
 history.jsonl
+status.json
+status.tmp

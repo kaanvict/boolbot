@@ -1441,6 +1441,22 @@ async def history(interaction: discord.Interaction, count: app_commands.Range[in
     await interaction.response.send_message(embed=e, view=view, ephemeral=True)
 
 
+@bot.tree.command(name="restart", description="Restart BoolBot if it's acting up (back in about 20 seconds)")
+@app_commands.guild_only()
+async def restart(interaction: discord.Interaction):
+    await interaction.response.send_message("🔄 Restarting. Back in about 20 seconds; then `/play` again.")
+    log.warning("Restart requested by %s in %s", interaction.user, interaction.guild.name)
+    for guild in bot.guilds:
+        if guild.voice_client:
+            try:
+                await set_vc_status(guild, None)
+                await guild.voice_client.disconnect(force=True)
+            except Exception:
+                pass
+    logging.shutdown()
+    os._exit(RESTART_CODE)  # BoolBot.vbs starts us again
+
+
 @bot.tree.command(name="nowplaying", description="Bring the live Now Playing panel to this channel")
 @app_commands.guild_only()
 async def nowplaying(interaction: discord.Interaction):
@@ -1463,12 +1479,58 @@ def gateway_ok():
     return bool(ka) and not bot.is_closed() and time.perf_counter() - ka._last_ack < 120
 
 
+STATUS_FILE = HERE / "status.json"  # read by FixBoolBot.pyw
+STALL_LIMIT = 30  # seconds a song may "play" without sending audio before we restart it
+_frames_seen: dict[int, tuple[int, float]] = {}  # guild -> (frames, when they last moved)
+
+
+async def heal_stalled_playback():
+    """After a voice reconnect the player can sit 'playing' with no audio. Restart that song."""
+    now = time.monotonic()
+    for guild in bot.guilds:
+        vc, src = guild.voice_client, current_source.get(guild.id)
+        if not (vc and vc.is_connected() and vc.is_playing() and src):
+            _frames_seen.pop(guild.id, None)
+            continue
+        frames, since = _frames_seen.get(guild.id, (-1, now))
+        if src.frames != frames:
+            _frames_seen[guild.id] = (src.frames, now)
+        elif now - since > STALL_LIMIT:
+            _frames_seen.pop(guild.id, None)
+            track = current_track.get(guild.id)
+            log.warning("Playback stalled in %s for %.0fs; restarting the song", guild.name, now - since)
+            if track:
+                get_queue(guild.id).insert(0, track)
+            vc.stop()  # 'after' callback starts the queue again
+
+
+def write_status():
+    vcs = [g.voice_client for g in bot.guilds if g.voice_client]
+    status = {
+        "t": time.time(), "pid": os.getpid(), "gateway": gateway_ok(),
+        "guilds": len(bot.guilds), "in_voice": len(vcs),
+        "playing": sum(1 for v in vcs if v.is_playing()),
+        "youtube_blocked": bool(yt_paused),
+    }
+    try:
+        tmp = STATUS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(status), encoding="utf-8")
+        os.replace(tmp, STATUS_FILE)
+    except OSError:
+        pass
+
+
 async def watchdog_beat():
     while True:
         now = time.monotonic()
         _beat["loop"] = now
         if gateway_ok():
             _beat["healthy"] = now
+        try:
+            await heal_stalled_playback()
+        except Exception:
+            log.exception("Stall check failed")
+        write_status()
         await asyncio.sleep(15)
 
 
