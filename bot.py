@@ -1630,10 +1630,11 @@ def history_message(guild, scope, count=None, who=None):
             break
         text += line + "\n"
     e.description = text
-    e.set_footer(text="Opens songs from session in a queue. To save in YouTube Music:\n"
-                      "1. swipe up from bottom queue tab\n"
-                      "2. tap the ≡+ button\n"
-                      "3. choose playlist to save to")
+    e.set_footer(text="Opens songs from session in a queue. To save in YouTube Music:\n\n"
+                      "1. open using YT Music button\n"
+                      "2. swipe up from bottom queue tab\n"
+                      "3. tap the ≡+ button\n"
+                      "4. choose playlist to save to")
     return e, songs
 
 
