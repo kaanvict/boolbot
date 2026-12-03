@@ -1631,7 +1631,7 @@ def history_message(guild, scope, count=None, who=None):
         text += line + "\n"
     e.description = text
     e.set_footer(text=f"{guild.name} · Buttons open the songs as a playlist. No sign-in needed. "
-                      "In YouTube Music the whole session plays as your queue (Up next).")
+                      "To save them all in YouTube Music: swipe up on the queue, tap the ≡+ button.")
     return e, songs
 
 
