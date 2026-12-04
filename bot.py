@@ -1146,6 +1146,26 @@ async def on_guild_join(guild):
         for cmd in bot.tree.get_commands(guild=source):
             bot.tree.add_command(cmd, guild=guild, override=True)
         await bot.tree.sync(guild=guild)
+    log.info("Added to server %s (%d members)", guild.name, guild.member_count or 0)
+    await welcome(guild)
+
+
+async def welcome(guild):
+    """First message in a new server: how to start, nothing else to set up."""
+    me = guild.me
+    spots = ([guild.system_channel] if guild.system_channel else []) + list(guild.text_channels)
+    ch = next((c for c in spots if c and c.permissions_for(me).send_messages), None)
+    if not ch:
+        return
+    e = discord.Embed(title="🎵 BoolBot is here", color=ACCENT_PLAYING, description=(
+        "**Join a voice channel and type `/play` with a song, artist, or YouTube/Spotify link.** That's it.\n\n"
+        "• `/queue` shows what's next, `/skip` skips, `/stop` stops\n"
+        "• `/history` lists tonight's songs, `/send` DMs them to you as a playlist\n"
+        "• Optional: make a text channel called **#boolbot** and the live player lives there"))
+    try:
+        await ch.send(embed=e, silent=True)
+    except discord.HTTPException:
+        pass
 
 
 @bot.listen("on_interaction")
